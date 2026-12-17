@@ -47,3 +47,4 @@ jobs:
           ./siftlog.exe summary --json sample.gz sample.log | grep '"total_entries":8'
           head -n 1 sample.log > baseline.log
           ./siftlog.exe diff --json baseline.log sample.gz | grep '"has_new_errors":true'
+          echo 'GET /?q=ZmxhZ3tzbW9rZX0= HTTP/1.1' | ./siftlog.exe ctf --json | grep -F 'flag{smoke}'

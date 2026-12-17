@@ -42,7 +42,7 @@ func TestCLI(t *testing.T) {
 		t.Fatal(s)
 	}
 	for _, v := range []string{"version", "-V", "--version"} {
-		if !strings.Contains(invoke(t, "", 0, v), "0.2.0") {
+		if !strings.Contains(invoke(t, "", 0, v), "0.3.0") {
 			t.Fatal(v)
 		}
 	}
@@ -181,5 +181,55 @@ func TestAutoColorRedirect(t *testing.T) {
 	defer f.Close()
 	if useColor("auto", f) {
 		t.Fatal("color enabled on regular file")
+	}
+}
+
+func TestCTF(t *testing.T) {
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a.log"), filepath.Join(dir, "b.log.gz")
+	var buf bytes.Buffer
+	z := gzip.NewWriter(&buf)
+	z.Write([]byte("2026-01-01 00:02:00 GET /?q=ZmxhZ3tzbW9rZX0="))
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{a: []byte("2026-01-01 00:00:00 flag{early}\n2026-01-01 00:01:00 ok\n  flag{trace}\n"), b: buf.Bytes()} {
+		if err := os.WriteFile(name, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dest := filepath.Join(dir, "report.json")
+	if got := invoke(t, "2026-01-01 00:02:01 flag{late}", 0, "ctf", "--since", "2026-01-01T00:01:00Z", "--until", "2026-01-01T00:02:00Z", "--output", dest, "--format", "json", filepath.Join(dir, "*.log*"), "-"); got != "" {
+		t.Fatal(got)
+	}
+	data, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r struct {
+		Schema string `json:"schema_version"`
+		Flags  []struct {
+			File, Encoding, Value string
+			Line                  int
+		}
+	}
+	if err := json.Unmarshal(data, &r); err != nil || r.Schema != "1.0" || len(r.Flags) != 2 || r.Flags[0].File != a || r.Flags[0].Line != 3 || r.Flags[1].File != b || r.Flags[1].Line != 1 || r.Flags[1].Encoding != "base64" || r.Flags[1].Value != "flag{smoke}" {
+		t.Fatal(string(data), err)
+	}
+	const line = "192.0.2.1 sqlmap FLAG{ok} CTF{skip} ?q=68656c6c6f20776f726c6421"
+	for _, mode := range []string{"always", "never", "auto"} {
+		t.Setenv("NO_COLOR", "")
+		out := invoke(t, line, 0, "ctf", "--prefix", "FLAG{", "--color", mode)
+		if strings.Contains(out, "\x1b") != (mode == "always") || !strings.Contains(out, "FLAG{ok}") || strings.Contains(out, "skip") || !strings.Contains(out, "hello world!") || !strings.Contains(out, "scanner") {
+			t.Fatal(out)
+		}
+	}
+	t.Setenv("NO_COLOR", "1")
+	if strings.Contains(invoke(t, line, 0, "ctf", "--color", "always"), "\x1b") {
+		t.Fatal("NO_COLOR")
+	}
+	invoke(t, "", 0, "ctf", "--json")
+	for _, args := range []string{"ctf --top -1", "ctf --since bad", "ctf --format csv", "ctf --color bad", "ctf missing.log", "ctf --prefix"} {
+		invoke(t, "", 2, strings.Fields(args)...)
 	}
 }

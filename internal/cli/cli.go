@@ -15,13 +15,14 @@ import (
 	"time"
 
 	"github.com/omimibot/siftlog/internal/analyze"
+	"github.com/omimibot/siftlog/internal/ctf"
 	"github.com/omimibot/siftlog/internal/format"
 	"github.com/omimibot/siftlog/internal/parser"
 	"github.com/omimibot/siftlog/internal/tail"
 )
 
-const Version = "0.2.0"
-const usage = "usage: siftlog summary|slice|bursts|tail [flags] [file|-]... | diff [flags] BASELINE TARGET | version"
+const Version = "0.3.0"
+const usage = "usage: siftlog summary|slice|bursts|ctf|tail [flags] [file|-]... | diff [flags] BASELINE TARGET | version"
 
 var errNew = errors.New("new error or fatal template detected")
 
@@ -48,7 +49,7 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	case "-h", "--help", "help":
 		_, err := fmt.Fprintln(out, usage)
 		return err
-	case "summary", "slice", "tail", "bursts", "diff":
+	case "summary", "slice", "tail", "bursts", "diff", "ctf":
 	default:
 		return fmt.Errorf("%s", usage)
 	}
@@ -59,11 +60,11 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	var top, n, minCount int
 	var poll, limit, bucket time.Duration
 	var threshold, ratio float64
-	var color string
+	var color, prefix string
 	var withFilename, failOnNew bool
 	var minDelta int
 	fs.StringVar(&color, "color", "auto", "auto, always or never")
-	if cmd == "diff" || cmd == "slice" {
+	if cmd == "diff" || cmd == "slice" || cmd == "ctf" {
 		fs.StringVar(&since, "since", "", "inclusive start")
 		fs.StringVar(&until, "until", "", "inclusive end")
 	}
@@ -72,6 +73,9 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	fs.BoolVar(&asJSON, "json", false, "emit JSON")
 	fs.StringVar(&clock, "now", "", "reference date or timestamp")
 	switch cmd {
+	case "ctf":
+		fs.StringVar(&prefix, "prefix", "", "literal flag prefix including opening brace")
+		fs.IntVar(&top, "top", 10, "maximum suspicious IPs")
 	case "summary", "diff":
 		if cmd == "diff" {
 			fs.Float64Var(&ratio, "spike-ratio", 2, "minimum target to baseline ratio")
@@ -202,6 +206,22 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	var gate bool
 	err = format.Output(output, out, func(w io.Writer) error {
 		switch cmd {
+		case "ctf":
+			scan := ctf.New(prefix)
+			for _, name := range paths {
+				line := 1
+				err := readFile(name, func(e parser.Entry) error {
+					if filter.Match(e) {
+						scan.Add(name, line, e)
+					}
+					line += e.Lines
+					return nil
+				})
+				if err != nil {
+					return err
+				}
+			}
+			return paint.Report(w, scan.Report(top), asJSON)
 		case "diff":
 			source := func(name string) analyze.ReadLog {
 				return func(emit func(parser.Entry) error) error { return readFile(name, emit) }

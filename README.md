@@ -1,4 +1,4 @@
-# siftlog v0.2.0
+# siftlog v0.3.0
 
 [![CI](https://github.com/omimibot/siftlog/actions/workflows/ci.yml/badge.svg)](https://github.com/omimibot/siftlog/actions/workflows/ci.yml)
 [![Release](https://github.com/omimibot/siftlog/actions/workflows/release.yml/badge.svg)](https://github.com/omimibot/siftlog/actions/workflows/release.yml)
@@ -37,7 +37,7 @@ cat api.log.gz | ./siftlog summary --json > report.json
 
 ## Input and output
 
-Pass one or more paths to `summary`, `slice`, or `bursts`. Omit the paths or use `-` for stdin. siftlog reads files in argument order and expands each glob in lexical order, including in Windows cmd.exe and PowerShell. An unmatched pattern is an error. Use explicit paths when rotation order matters.
+Pass one or more paths to `summary`, `slice`, `ctf`, or `bursts`. Omit the paths or use `-` for stdin. siftlog reads files in argument order and expands each glob in lexical order, including in Windows cmd.exe and PowerShell. An unmatched pattern is an error. Use explicit paths when rotation order matters.
 
 ```sh
 siftlog summary app.log.2.gz app.log.1.gz app.log
@@ -56,6 +56,25 @@ Use `--json` or `--format json` for a document with `"schema_version":"1.0"`. Sl
 Text output uses `--color auto` by default. Use `--color always` to keep colors through a pipe or `--color never` to disable them. A nonempty `NO_COLOR`, JSON output, or `--output` disables coloring even with `always`.
 
 Run `siftlog COMMAND --help` for the flags. Success, including an empty match set, exits with 0. Invalid usage and I/O errors exit with 2.
+
+## Hunting flags and investigating requests
+
+```sh
+siftlog ctf "access.log*" auth.log
+siftlog ctf --prefix 'TEAM{' --since -1h --format json --output findings.json app.log.gz
+echo 'GET /?q=ZmxhZ3tzbW9rZX0= HTTP/1.1' | siftlog ctf -
+```
+
+The last example finds `flag{smoke}` on line 1 of stdin. The default search recognizes `flag`, `ctf`, `picoCTF`, `HTB`, `THM`, `DUCTF`, and `SECCON` before a brace-delimited value, ignoring case. Use `--prefix` with a literal, case-sensitive opening string to replace that list.
+
+The JSON report contains four arrays.
+
+- `flags` records the file (`-` for stdin), physical line starting at 1, encoding, and recovered value. The scanner checks raw text, URL escapes and plus signs, and Base64 and hex tokens, including tokens exposed by URL decoding.
+- `payloads` shows printable UTF-8 decoded from Base64 or hex tokens at least 24 characters long. Reports can contain secrets.
+- `attacks` lists matching lines by category. Look for SQL injection (`sqli`), traversal or local file inclusion (`lfi`), command injection or webshells (`cmdi`), cross-site scripting (`xss`), scanner names (`scanner`), and login failures (`auth`). Three 401 or 403 responses from one IP within a minute add one auth hint per IP. Three untimed denials also count.
+- `top_ips` ranks up to 10 sources by the sum of category hits, 4xx responses, and 5xx responses. Ties sort by IP string. Each row includes first and last seen times and the categories triggered. Use `--top N` to change the limit.
+
+Treat matches as leads. The scanner prefers structured source fields such as `src_ip`, `client_ip`, and `remote_addr`, then falls back to the first IP in the entry. Check the original line before attributing activity to a client.
 
 ## Reading a summary
 

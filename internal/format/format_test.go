@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/omimibot/siftlog/internal/analyze"
+	"github.com/omimibot/siftlog/internal/ctf"
 	"github.com/omimibot/siftlog/internal/parser"
 )
 
@@ -95,6 +96,33 @@ func TestColor(t *testing.T) {
 		err := c.Report(&buf, &analyze.Diff{New: []analyze.Change{{Template: "ERROR foo", Target: 2, Delta: 2}}}, j)
 		if err != nil || j && !json.Valid(buf.Bytes()) || !j && !strings.Contains(buf.String(), "\x1b[1mNew templates:\x1b[0m\n  0 -> 2 (+2)") {
 			t.Fatal(buf.String(), err)
+		}
+	}
+}
+
+func TestCTFReport(t *testing.T) {
+	s := ctf.New("")
+	s.Add("web", 9, parser.Entry{Raw: "192.0.2.1 sqlmap flag{trace} ?q=68656c6c6f20776f726c6421", Status: 403})
+	r := s.Report(10)
+	for _, j := range []bool{false, true} {
+		var buf bytes.Buffer
+		if err := Color(true).Report(&buf, r, j); err != nil {
+			t.Fatal(err)
+		}
+		if j {
+			var got ctf.Report
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil || got.Schema != "1.0" || len(got.Top) != 1 || got.Top[0].ClientErrors != 1 || got.Flags[0].Value != "flag{trace}" || got.Payloads[0].Value != "hello world!" || got.Attacks[0].Category != "scanner" {
+				t.Fatal(buf.String(), err)
+			}
+		} else {
+			for _, want := range []string{"\x1b[1mFlags\x1b[0m", `"web":9  raw  "flag{trace}"`, `hex  "hello world!"`, "scanner  192.0.2.1", "hits=1  4xx=1  5xx=0"} {
+				if !strings.Contains(buf.String(), want) {
+					t.Fatal(buf.String())
+				}
+			}
+		}
+		if Color(false).Report(brokenWriter{}, r, j) != io.ErrClosedPipe {
+			t.Fatal("lost write error")
 		}
 	}
 }

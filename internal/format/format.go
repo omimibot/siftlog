@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/omimibot/siftlog/internal/analyze"
+	"github.com/omimibot/siftlog/internal/ctf"
 	"github.com/omimibot/siftlog/internal/parser"
 )
 
@@ -69,6 +70,8 @@ func (c Color) header(s string) string {
 func (c Color) Report(w io.Writer, v any, asJSON bool) error {
 	if asJSON {
 		switch x := v.(type) {
+		case ctf.Report:
+			return json.NewEncoder(w).Encode(x)
 		case *analyze.Diff:
 			return json.NewEncoder(w).Encode(struct {
 				Schema string `json:"schema_version"`
@@ -87,6 +90,27 @@ func (c Color) Report(w io.Writer, v any, asJSON bool) error {
 		}
 	}
 	switch x := v.(type) {
+	case ctf.Report:
+		var buf strings.Builder
+		for _, section := range []struct {
+			name string
+			rows []ctf.Finding
+		}{{"Flags", x.Flags}, {"Encoded payloads", x.Payloads}} {
+			fmt.Fprintf(&buf, "%s (%d)\n", c.header(section.name), len(section.rows))
+			for _, f := range section.rows {
+				fmt.Fprintf(&buf, "  %q:%d  %s  %q\n", f.File, f.Line, f.Encoding, f.Value)
+			}
+		}
+		fmt.Fprintf(&buf, "%s (%d)\n", c.header("Attack indicators"), len(x.Attacks))
+		for _, a := range x.Attacks {
+			fmt.Fprintf(&buf, "  %q:%d  %s  %s\n", a.File, a.Line, a.Category, a.IP)
+		}
+		fmt.Fprintln(&buf, c.header("Top suspicious IPs"))
+		for _, ip := range x.Top {
+			fmt.Fprintf(&buf, "  %s  hits=%d  4xx=%d  5xx=%d  %s to %s  %s\n", ip.IP, ip.Hits, ip.ClientErrors, ip.ServerErrors, ip.First.Format(time.RFC3339Nano), ip.Last.Format(time.RFC3339Nano), strings.Join(ip.Categories, ","))
+		}
+		_, err := io.WriteString(w, buf.String())
+		return err
 	case *analyze.Diff:
 		var buf strings.Builder
 		fmt.Fprintf(&buf, "%s %s\n%s %v\n", c.header("Level deltas:"), c.highlight(fmt.Sprint(x.Levels)), c.header("HTTP deltas:"), x.HTTP)
