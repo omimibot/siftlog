@@ -3,12 +3,14 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -18,12 +20,17 @@ import (
 	"github.com/omimibot/siftlog/internal/tail"
 )
 
-const Version = "0.1.0"
-const usage = "usage: siftlog summary|slice|bursts|tail [flags] [file|-] | version"
+const Version = "0.2.0"
+const usage = "usage: siftlog summary|slice|bursts|tail [flags] [file|-]... | diff [flags] BASELINE TARGET | version"
+
+var errNew = errors.New("new error or fatal template detected")
 
 func Run(args []string, in io.Reader, out, stderr io.Writer) int {
 	if err := run(args, in, out, stderr); err != nil {
 		fmt.Fprintln(stderr, "siftlog:", err)
+		if err == errNew {
+			return 1
+		}
 		return 2
 	}
 	return 0
@@ -41,7 +48,7 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	case "-h", "--help", "help":
 		_, err := fmt.Fprintln(out, usage)
 		return err
-	case "summary", "slice", "tail", "bursts":
+	case "summary", "slice", "tail", "bursts", "diff":
 	default:
 		return fmt.Errorf("%s", usage)
 	}
@@ -51,13 +58,26 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	var asJSON, fields, fold, follow bool
 	var top, n, minCount int
 	var poll, limit, bucket time.Duration
-	var threshold float64
+	var threshold, ratio float64
+	var color string
+	var withFilename, failOnNew bool
+	var minDelta int
+	fs.StringVar(&color, "color", "auto", "auto, always or never")
+	if cmd == "diff" || cmd == "slice" {
+		fs.StringVar(&since, "since", "", "inclusive start")
+		fs.StringVar(&until, "until", "", "inclusive end")
+	}
 	fs.StringVar(&output, "output", "", "atomic output file")
 	fs.StringVar(&style, "format", "text", "text or json")
 	fs.BoolVar(&asJSON, "json", false, "emit JSON")
 	fs.StringVar(&clock, "now", "", "reference date or timestamp")
 	switch cmd {
-	case "summary":
+	case "summary", "diff":
+		if cmd == "diff" {
+			fs.Float64Var(&ratio, "spike-ratio", 2, "minimum target to baseline ratio")
+			fs.IntVar(&minDelta, "min-delta", 3, "minimum count increase")
+			fs.BoolVar(&failOnNew, "fail-on-new", false, "exit 1 on new errors or fatals")
+		}
 		fs.IntVar(&top, "top", 10, "maximum templates")
 	case "bursts":
 		fs.DurationVar(&bucket, "bucket", time.Minute, "bucket duration")
@@ -77,17 +97,17 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 			fs.DurationVar(&poll, "poll", 200*time.Millisecond, "poll interval")
 			fs.DurationVar(&limit, "exit-after", 0, "follow duration")
 		} else {
-			fs.StringVar(&since, "since", "", "inclusive start")
-			fs.StringVar(&until, "until", "", "inclusive end")
+			fs.BoolVar(&withFilename, "with-filename", false, "show input filenames")
+			fs.BoolVar(&withFilename, "H", false, "show input filenames")
 			fs.StringVar(&pattern, "regex", "", "regular expression")
 			fs.StringVar(&exclude, "exclude", "", "excluded substring")
 		}
 	}
-	// Accept a leading filename as well as the usual trailing operand.
+	// Accept leading filenames as well as the usual trailing operand.
 	rest := args[1:]
-	path := "-"
-	if len(rest) > 0 && (!strings.HasPrefix(rest[0], "-") || rest[0] == "-") {
-		path = rest[0]
+	var paths []string
+	for len(rest) > 0 && (!strings.HasPrefix(rest[0], "-") || rest[0] == "-") {
+		paths = append(paths, rest[0])
 		rest = rest[1:]
 	}
 	if err := fs.Parse(rest); err != nil {
@@ -96,12 +116,28 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 		}
 		return err
 	}
-	if fs.NArg() > 1 || fs.NArg() == 1 && len(rest) != len(args)-1 {
-		return fmt.Errorf("expected one input")
+	paths = append(paths, fs.Args()...)
+	if color != "auto" && color != "always" && color != "never" {
+		return fmt.Errorf("expected --color auto, always or never")
 	}
-	if fs.NArg() == 1 {
-		path = fs.Arg(0)
+	if cmd == "diff" {
+		if len(paths) != 2 || paths[0] == "-" && paths[1] == "-" {
+			return fmt.Errorf("expected baseline and target (stdin at most once)")
+		}
+		if ratio <= 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) || minDelta < 0 {
+			return fmt.Errorf("expected positive finite --spike-ratio and nonnegative --min-delta")
+		}
+	} else if cmd != "tail" {
+		var err error
+		paths, err = expand(paths)
+		if err != nil {
+			return err
+		}
 	}
+	if len(paths) == 0 {
+		paths = []string{"-"}
+	}
+	path := paths[0]
 	if style != "text" && style != "json" {
 		return fmt.Errorf("expected --format text or json")
 	}
@@ -109,7 +145,7 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 		return fmt.Errorf("--top must be nonnegative")
 	}
 	if cmd == "tail" {
-		if path == "-" || strings.HasSuffix(strings.ToLower(path), ".gz") {
+		if len(paths) != 1 || path == "-" || strings.HasSuffix(strings.ToLower(path), ".gz") {
 			return fmt.Errorf("tail requires an uncompressed file")
 		}
 		if n < 0 || poll <= 0 || limit < 0 {
@@ -137,7 +173,7 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	read := func(emit func(parser.Entry) error) error {
+	readFile := func(path string, emit func(parser.Entry) error) error {
 		if path == "-" {
 			return parser.Read(in, "", now, emit)
 		}
@@ -148,8 +184,34 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 		defer f.Close()
 		return parser.Read(f, path, now, emit)
 	}
-	return format.Output(output, out, func(w io.Writer) error {
+	read := func(emit func(parser.Entry) error) error {
+		for _, name := range paths {
+			err := readFile(name, func(e parser.Entry) error {
+				if withFilename {
+					e.Filename = name
+				}
+				return emit(e)
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	paint := format.Color(!asJSON && output == "" && useColor(color, out))
+	var gate bool
+	err = format.Output(output, out, func(w io.Writer) error {
 		switch cmd {
+		case "diff":
+			source := func(name string) analyze.ReadLog {
+				return func(emit func(parser.Entry) error) error { return readFile(name, emit) }
+			}
+			d, err := analyze.Compare(source(paths[0]), source(paths[1]), filter, ratio, minDelta, top)
+			if err != nil {
+				return err
+			}
+			gate = failOnNew && d.NewFailure
+			return paint.Report(w, d, asJSON)
 		case "summary":
 			s := analyze.NewSummary()
 			defer s.Close()
@@ -159,16 +221,16 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 			if err := s.Finish(top); err != nil {
 				return err
 			}
-			return format.Report(w, s, asJSON)
+			return paint.Report(w, s, asJSON)
 		case "bursts":
 			b := analyze.NewBursts(bucket)
 			if err := read(b.Add); err != nil {
 				return err
 			}
 			b.Finish(threshold, minCount, baseline == "mean")
-			return format.Report(w, b, asJSON)
+			return paint.Report(w, b, asJSON)
 		default:
-			return format.Entries(w, asJSON, fields, func(emit func(parser.Entry) error) error {
+			return paint.Entries(w, asJSON, fields, func(emit func(parser.Entry) error) error {
 				match := func(e parser.Entry) error {
 					if filter.Match(e) {
 						return emit(e)
@@ -189,4 +251,41 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 			})
 		}
 	})
+	if err == nil && gate {
+		return errNew
+	}
+	return err
+}
+
+func expand(args []string) ([]string, error) {
+	var paths []string
+	for _, arg := range args {
+		if !strings.ContainsAny(arg, "*?[") {
+			paths = append(paths, arg)
+			continue
+		}
+		matches, err := filepath.Glob(arg)
+		if err != nil {
+			return nil, err
+		}
+		if len(matches) == 0 {
+			return nil, fmt.Errorf("no matches for %q", arg)
+		}
+		paths = append(paths, matches...)
+	}
+	return paths, nil
+}
+
+func useColor(mode string, w io.Writer) bool {
+	if os.Getenv("NO_COLOR") != "" || mode == "never" {
+		return false
+	}
+	if mode == "always" {
+		return true
+	}
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	return isTerminal(f)
 }

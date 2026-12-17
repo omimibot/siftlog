@@ -1,4 +1,4 @@
-# siftlog
+# siftlog v0.2.0
 
 [![CI](https://github.com/omimibot/siftlog/actions/workflows/ci.yml/badge.svg)](https://github.com/omimibot/siftlog/actions/workflows/ci.yml)
 [![Release](https://github.com/omimibot/siftlog/actions/workflows/release.yml/badge.svg)](https://github.com/omimibot/siftlog/actions/workflows/release.yml)
@@ -37,11 +37,23 @@ cat api.log.gz | ./siftlog summary --json > report.json
 
 ## Input and output
 
-Pass one file to `summary`, `slice`, or `bursts`. Omit the path or use `-` for stdin. A `.gz` suffix or gzip header triggers decompression, including on pipes. Plain text, JSONL, and logfmt can share a stream. For structured logs, typical fields are `time`, `ts`, `timestamp`, `level`, `severity`, `msg`, `message`, `status`, and `status_code`.
+Pass one or more paths to `summary`, `slice`, or `bursts`. Omit the paths or use `-` for stdin. siftlog reads files in argument order and expands each glob in lexical order, including in Windows cmd.exe and PowerShell. An unmatched pattern is an error. Use explicit paths when rotation order matters.
+
+```sh
+siftlog summary app.log.2.gz app.log.1.gz app.log
+siftlog slice -H --level error "logs/*.log*"
+siftlog bursts "logs/*.log*"
+```
+
+`slice -H` (or `--with-filename`) prefixes each matching log line with `<file>:`, including stack frames. In JSON it adds a `filename` field to each entry.
+
+A `.gz` suffix or gzip header triggers decompression, including on pipes. Plain text, JSONL, and logfmt can share a stream. For structured logs, typical fields are `time`, `ts`, `timestamp`, `level`, `severity`, `msg`, `message`, `status`, and `status_code`.
 
 Timestamps can use RFC3339 with fractional seconds, space-separated ISO dates and times, Go's slash-separated dates, comma milliseconds, syslog, or Apache/Nginx access log syntax. Missing zones default to UTC. Syslog dates use the year of the reference clock. CRLF and LF input produce LF output.
 
 Use `--json` or `--format json` for a document with `"schema_version":"1.0"`. Slice and tail stream an `entries` array that closes when the command finishes. Missing timestamps appear as the Go zero time in JSON. Text is the default. With `--output PATH`, siftlog writes a temporary file in the destination directory and renames it after success. It refuses existing symlinks. For live output, use stdout.
+
+Text output uses `--color auto` by default. Use `--color always` to keep colors through a pipe or `--color never` to disable them. A nonempty `NO_COLOR`, JSON output, or `--output` disables coloring even with `always`.
 
 Run `siftlog COMMAND --help` for the flags. Success, including an empty match set, exits with 0. Invalid usage and I/O errors exit with 2.
 
@@ -54,6 +66,26 @@ The sparkline shows the fraction of ERROR and FATAL entries in each UTC interval
 The top 10 error, fatal, and warning templates are ranked by count, then alphabetically. Change the limit with `--top`. For example, `connection to 10.0.0.8 failed after 42 attempts` becomes `connection to <IP> failed after <NUM> attempts`. UUIDs, hex IDs, ISO timestamps, and quoted strings also get placeholders. JSON retains the first sample and the earliest and latest observed times. Samples and raw lines can contain sensitive values.
 
 Summary memory is bounded for fixed entry size and top limit. At 4,096 distinct templates the counter writes a sorted run to the system temporary directory. It merges runs for exact counts and removes them on return. Allow temporary disk space for high-cardinality input.
+
+## Comparing two logs
+
+```sh
+siftlog diff baseline.log.gz canary.log
+siftlog diff --spike-ratio 2 --min-delta 3 --top 20 baseline.log canary.log
+siftlog diff --fail-on-new --format json --output changes.json baseline.log canary.log
+```
+
+Compare similar traffic volumes over equal time spans. Deltas are target counts minus baseline counts. The same inclusive `--since` and `--until` bounds apply to both inputs. Either input can be `-`.
+
+The report shows FATAL, ERROR, WARN and INFO deltas plus HTTP 4xx and 5xx deltas. It groups ERROR, FATAL and WARN messages using the summary normalizer and keeps one counter per distinct template in memory.
+
+- `new_templates` appeared only in the target.
+- `spiking_templates` appeared in both logs. By default the target count must at least double and increase by at least three.
+- `resolved_templates` appeared only in the baseline.
+
+Each list shows up to `--top` results (default 10), highest count first, using baseline counts for resolved templates. JSON rows include `template`, `baseline_count`, `target_count` and `delta`. The `level_deltas` and `http_deltas` maps cover the full comparison.
+
+With `--fail-on-new`, siftlog writes the report and exits 1 if any new template includes an ERROR or FATAL, even outside the displayed results. New warnings alone leave the exit code at 0. The JSON field `has_new_errors` records this check regardless of the flag.
 
 ## Slicing a trace
 

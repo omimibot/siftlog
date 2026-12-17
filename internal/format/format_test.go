@@ -50,12 +50,12 @@ func TestReports(t *testing.T) {
 		var buf bytes.Buffer
 		for _, v := range []any{s, b} {
 			buf.Reset()
-			if err := Report(&buf, v, j); err != nil || !strings.Contains(buf.String(), "broken") || j && !json.Valid(buf.Bytes()) {
+			if err := Color(false).Report(&buf, v, j); err != nil || !strings.Contains(buf.String(), "broken") || j && !json.Valid(buf.Bytes()) {
 				t.Fatal(err, buf.String())
 			}
 		}
 		buf.Reset()
-		err := Entries(&buf, j, true, func(emit func(parser.Entry) error) error {
+		err := Color(false).Entries(&buf, j, true, func(emit func(parser.Entry) error) error {
 			return parser.Read(strings.NewReader("msg=broken\nINFO ok"), "", time.Now(), emit)
 		})
 		if err != nil || !strings.Contains(buf.String(), "broken") || j && !json.Valid(buf.Bytes()) || !j && !strings.Contains(buf.String(), `"msg": "broken"`) {
@@ -70,13 +70,31 @@ func (brokenWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
 func TestWriteFailure(t *testing.T) {
 	for _, v := range []any{analyze.NewSummary(), analyze.NewBursts(time.Minute)} {
-		if Report(brokenWriter{}, v, false) != io.ErrClosedPipe {
+		if Color(false).Report(brokenWriter{}, v, false) != io.ErrClosedPipe {
 			t.Fatal("lost report error")
 		}
 	}
 	for _, j := range []bool{true, false} {
-		if Entries(brokenWriter{}, j, false, func(emit func(parser.Entry) error) error { return emit(parser.Entry{}) }) != io.ErrClosedPipe {
+		if Color(false).Entries(brokenWriter{}, j, false, func(emit func(parser.Entry) error) error { return emit(parser.Entry{}) }) != io.ErrClosedPipe {
 			t.Fatal("lost entry error")
+		}
+	}
+}
+
+func TestColor(t *testing.T) {
+	var buf bytes.Buffer
+	c := Color(true)
+	err := c.Entries(&buf, false, false, func(emit func(parser.Entry) error) error {
+		return emit(parser.Entry{Filename: "app", Raw: "INFO WARN error FATAL\n  trace"})
+	})
+	if err != nil || buf.String() != "app:\x1b[36mINFO\x1b[0m \x1b[33mWARN\x1b[0m \x1b[31merror\x1b[0m \x1b[31mFATAL\x1b[0m\napp:  trace\n" {
+		t.Fatal(buf.String(), err)
+	}
+	for _, j := range []bool{true, false} {
+		buf.Reset()
+		err := c.Report(&buf, &analyze.Diff{New: []analyze.Change{{Template: "ERROR foo", Target: 2, Delta: 2}}}, j)
+		if err != nil || j && !json.Valid(buf.Bytes()) || !j && !strings.Contains(buf.String(), "\x1b[1mNew templates:\x1b[0m\n  0 -> 2 (+2)") {
+			t.Fatal(buf.String(), err)
 		}
 	}
 }

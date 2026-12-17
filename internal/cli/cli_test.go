@@ -42,7 +42,7 @@ func TestCLI(t *testing.T) {
 		t.Fatal(s)
 	}
 	for _, v := range []string{"version", "-V", "--version"} {
-		if !strings.Contains(invoke(t, "", 0, v), "0.1.0") {
+		if !strings.Contains(invoke(t, "", 0, v), "0.2.0") {
 			t.Fatal(v)
 		}
 	}
@@ -52,4 +52,134 @@ func TestCLI(t *testing.T) {
 		invoke(t, "", 2, strings.Fields(args)...)
 	}
 	invoke(t, "", 2)
+}
+
+func fixture(t *testing.T, dir, name, data string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if strings.HasSuffix(name, ".gz") {
+		var buf bytes.Buffer
+		z := gzip.NewWriter(&buf)
+		if _, err := z.Write([]byte(data)); err != nil {
+			t.Fatal(err)
+		}
+		if err := z.Close(); err != nil {
+			t.Fatal(err)
+		}
+		data = buf.String()
+	}
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestMultiple(t *testing.T) {
+	dir := t.TempDir()
+	const failure = "2026-12-17 10:05:00 ERROR failed\n  trace\n"
+	a := fixture(t, dir, "a.log.gz", "2026-12-17 10:00:00 INFO start\n"+failure)
+	b := fixture(t, dir, "b.log", failure+failure)
+	glob := filepath.Join(dir, "*.log*")
+	for _, args := range [][]string{{a, b}, {glob}} {
+		for cmd, want := range map[string]string{"summary": `"total_entries":4`, "bursts": `"count":3`, "slice": `"entries":[`} {
+			out := invoke(t, "", 0, append([]string{cmd, "--json"}, args...)...)
+			if !json.Valid([]byte(out)) || !strings.Contains(out, want) {
+				t.Fatal(out)
+			}
+		}
+		for _, flag := range []string{"--with-filename", "-H"} {
+			out := invoke(t, "", 0, append([]string{"slice", flag, "--level", "ERROR"}, args...)...)
+			prefixed := func(path string) string { return path + ":2026-12-17 10:05:00 ERROR failed\n" + path + ":  trace\n" }
+			if out != prefixed(a)+prefixed(b)+prefixed(b) {
+				t.Fatal(out)
+			}
+		}
+	}
+	if out := invoke(t, "INFO stdin\n", 0, "slice", b, "-", "-H"); !strings.HasSuffix(out, "-:INFO stdin\n") {
+		t.Fatal(out)
+	}
+	for _, pattern := range []string{"[", filepath.Join(dir, "missing*")} {
+		invoke(t, "", 2, "summary", pattern)
+	}
+	invoke(t, "", 2, "tail", a, b)
+}
+
+func TestDiff(t *testing.T) {
+	dir := t.TempDir()
+	a := fixture(t, dir, "base.gz", "level=error msg=\"retry 1\" status=404\nWARN gone\nINFO ok\n")
+	b := fixture(t, dir, "target.gz", strings.Repeat(`{"level":"ERROR","msg":"retry 2","status":503}`+"\n", 4)+"FATAL dead\nWARN slow\nWARN slow\n")
+	out := invoke(t, "", 1, "diff", a, b, "--fail-on-new", "--format", "json")
+	var report struct {
+		Schema string `json:"schema_version"`
+		New    []struct {
+			Template string
+			Count    int `json:"target_count"`
+		} `json:"new_templates"`
+		Spikes   []struct{ Delta int }       `json:"spiking_templates"`
+		Resolved []struct{ Template string } `json:"resolved_templates"`
+		Levels   map[string]int              `json:"level_deltas"`
+		HTTP     map[string]int              `json:"http_deltas"`
+	}
+	if err := json.Unmarshal([]byte(out), &report); err != nil || report.Schema != "1.0" || len(report.New) != 2 || report.New[0].Count != 2 || report.New[0].Template != "WARN slow" || len(report.Spikes) != 1 || report.Spikes[0].Delta != 3 || len(report.Resolved) != 1 || report.Resolved[0].Template != "WARN gone" || report.Levels["FATAL"] != 1 || report.Levels["INFO"] != -1 || report.Levels["ERROR"] != 3 || report.Levels["WARN"] != 1 || report.HTTP["4xx"] != -1 || report.HTTP["5xx"] != 4 {
+		t.Fatal(out, err)
+	}
+	dest := filepath.Join(dir, "report")
+	invoke(t, "", 1, "diff", "--top", "1", "--fail-on-new", "--output", dest, a, b)
+	data, err := os.ReadFile(dest)
+	if err != nil || strings.Contains(string(data), "dead") || !strings.Contains(string(data), "WARN slow") {
+		t.Fatal(string(data), err)
+	}
+	invoke(t, "WARN only", 0, "diff", "--fail-on-new", a, "-")
+	invoke(t, "ERROR new", 1, "diff", "--fail-on-new", a, "-")
+	invoke(t, "", 0, "diff", "--fail-on-new", b, b)
+	invoke(t, "2026-12-17 00:00:00 ERROR new", 0, "diff", "--fail-on-new", "--since", "2026-12-18", "--until", "2026-12-19", a, "-")
+	for _, args := range [][]string{{"--spike-ratio", "5"}, {"--min-delta", "4"}} {
+		if out := invoke(t, "", 0, "diff", a, b, args[0], args[1]); strings.Contains(out, "retry") {
+			t.Fatal(out)
+		}
+	}
+	for _, args := range []string{"diff", "diff - -", "diff --spike-ratio NaN a b", "diff --min-delta -1 a b", "diff missing -", "slice --color bad"} {
+		invoke(t, "", 2, strings.Fields(args)...)
+	}
+}
+
+func TestColor(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	dir := t.TempDir()
+	a := fixture(t, dir, "log", "INFO ok\nERROR fail\n")
+	for _, cmd := range []string{"summary", "slice", "bursts", "diff", "tail"} {
+		args := []string{cmd, "--color", "always", a}
+		if cmd == "diff" {
+			args = append(args, a)
+		}
+		if out := invoke(t, "", 0, args...); !strings.Contains(out, "\x1b[") {
+			t.Fatal(cmd, out)
+		}
+	}
+	for _, args := range [][]string{{}, {"--color", "never"}, {"--color", "always", "--json"}} {
+		if out := invoke(t, "ERROR fail", 0, append([]string{"slice"}, args...)...); strings.Contains(out, "\x1b") || strings.Contains(out, `\u001b`) {
+			t.Fatal(out)
+		}
+	}
+	dest := filepath.Join(dir, "out")
+	invoke(t, "ERROR fail", 0, "slice", "--output", dest, "--color", "always")
+	if data, err := os.ReadFile(dest); err != nil || string(data) != "ERROR fail\n" {
+		t.Fatal(err, string(data))
+	}
+	t.Setenv("NO_COLOR", "1")
+	if out := invoke(t, "WARN bad", 0, "slice", "--color", "always"); out != "WARN bad\n" {
+		t.Fatal(out)
+	}
+}
+
+func TestAutoColorRedirect(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	f, err := os.CreateTemp(t.TempDir(), "redirect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if useColor("auto", f) {
+		t.Fatal("color enabled on regular file")
+	}
 }

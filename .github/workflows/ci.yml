@@ -44,3 +44,6 @@ jobs:
           ./siftlog.exe slice --level ERROR sample.gz > matches
           test "$(grep -c failed matches)" = 3
           ./siftlog.exe bursts --json sample.log | grep '"count":3'
+          ./siftlog.exe summary --json sample.gz sample.log | grep '"total_entries":8'
+          head -n 1 sample.log > baseline.log
+          ./siftlog.exe diff --json baseline.log sample.gz | grep '"has_new_errors":true'

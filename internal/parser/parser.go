@@ -13,13 +13,14 @@ import (
 )
 
 type Entry struct {
-	Raw     string         `json:"raw"`
-	Message string         `json:"message"`
-	Time    time.Time      `json:"time"`
-	Level   string         `json:"level"`
-	Status  int            `json:"status,omitempty"`
-	Lines   int            `json:"lines"`
-	Fields  map[string]any `json:"fields,omitempty"`
+	Filename string         `json:"filename,omitempty"`
+	Raw      string         `json:"raw"`
+	Message  string         `json:"message"`
+	Time     time.Time      `json:"time"`
+	Level    string         `json:"level"`
+	Status   int            `json:"status,omitempty"`
+	Lines    int            `json:"lines"`
+	Fields   map[string]any `json:"fields,omitempty"`
 }
 
 var (

@@ -80,3 +80,26 @@ func TestBursts(t *testing.T) {
 		t.Fatal(sparse)
 	}
 }
+
+func TestCompare(t *testing.T) {
+	log := func(lines ...string) ReadLog {
+		return func(emit func(parser.Entry) error) error {
+			for _, line := range lines {
+				if err := emit(parser.Parse(line, now)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	base := log("WARN gone", "ERROR retry 1", "INFO status=404", "ERROR stable")
+	target := log("ERROR retry 2", "ERROR retry 3", "ERROR retry 4", "ERROR retry 5", "WARN z", "WARN a", "FATAL panic status=503", "WARN z", "ERROR stable", "ERROR stable")
+	d, err := Compare(base, target, Filter{}, 2, 3, 3)
+	if err != nil || !d.NewFailure || len(d.New) != 3 || d.New[0].Target != 2 || d.New[1].Template != "FATAL panic status=<NUM>" || len(d.Spiking) != 1 || d.Spiking[0] != (Change{"ERROR retry <NUM>", 1, 4, 3}) || len(d.Resolved) != 1 || d.Resolved[0].Delta != -1 || d.HTTP["4xx"] != -1 || d.HTTP["5xx"] != 1 || d.Levels["INFO"] != -1 {
+		t.Fatalf("%+v %v", d, err)
+	}
+	d, err = Compare(base, target, Filter{Since: now}, 2, 3, 1)
+	if err != nil || len(d.New) != 0 || d.NewFailure {
+		t.Fatal(d, err)
+	}
+}
