@@ -1,0 +1,43 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        go: ['1.22.x', '1.24.x']
+        include:
+          - os: macos-15
+            go: '1.24.x'
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: Check module and formatting
+        run: |
+          test "$(go list -m all | tr -d "\r")" = github.com/omimibot/siftlog
+          gofmt -l .
+          test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -race -cover ./...
+      - name: Smoke test
+        run: |
+          go build -o siftlog.exe ./cmd/siftlog
+          printf '%s\n' '2026-12-17 10:00:00 INFO ok' > sample.log
+          for n in 1 2 3; do
+            echo "2026-12-17 10:04:0$n ERROR failed $n" >> sample.log
+          done
+          gzip -c sample.log > sample.gz
+          ./siftlog.exe summary --json sample.gz | grep '"total_entries":4'
+          ./siftlog.exe slice --level ERROR sample.gz > matches
+          test "$(grep -c failed matches)" = 3
+          ./siftlog.exe bursts --json sample.log | grep '"count":3'
