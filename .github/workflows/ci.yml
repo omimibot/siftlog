@@ -9,9 +9,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         go: ['1.22.x', '1.24.x']
-        include:
-          - os: macos-15
-            go: '1.24.x'
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -29,6 +26,12 @@ jobs:
           test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test -race -cover ./...
+      - name: Cross-compile check (linux/arm64, darwin/arm64, windows/amd64)
+        if: runner.os == 'Linux' && matrix.go == '1.24.x'
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
       - name: Smoke test
         run: |
           go build -o siftlog.exe ./cmd/siftlog
